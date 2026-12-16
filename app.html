@@ -25,7 +25,7 @@
 <script>
 "use strict";
 const KEYS=['date','sleep_hours','resting_hr_bpm','apple_sdnn_ms','exercise_minutes','steps'];
-const SPEC=[{key:'sleep_hours',name:'Recorded sleep',unit:'h',digits:2,scale:.30,lower:true,color:'#687ac5',symbol:'☾'},{key:'resting_hr_bpm',name:'Resting heart rate',unit:'bpm',digits:0,scale:.15,lower:false,color:'#b97956',symbol:'♥'},{key:'apple_sdnn_ms',name:'Apple Watch SDNN',unit:'ms',digits:1,scale:.30,lower:true,color:'#168b71',symbol:'∿'}];
+const SPEC=[{key:'sleep_hours',name:'Recorded sleep',unit:'h',digits:2,scale:.30,lower:true,color:'#687ac5',symbol:'☾'},{key:'resting_hr_bpm',name:'Resting heart rate',unit:'bpm',digits:0,scale:.15,lower:false,color:'#b97956',symbol:'♥'},{key:'apple_sdnn_ms',name:'Apple Watch SDNN (daily median)',unit:'ms',digits:1,scale:.30,lower:true,color:'#168b71',symbol:'∿'}];
 const STORE='neilhealth-intelligence-v1';const $=id=>document.getElementById(id),valid=v=>typeof v==='number'&&Number.isFinite(v)&&v>0,median=a=>{a=[...a].sort((x,y)=>x-y);return a.length?(a[Math.floor((a.length-1)/2)]+a[Math.floor(a.length/2)])/2:null},dayNum=d=>Date.parse(d+'T00:00:00Z')/86400000,fmt=(v,d=1)=>Number.isFinite(v)?v.toFixed(d):'—',dayLabel=d=>new Date(d+'T12:00:00Z').toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:'Europe/London'}),ukToday=()=>{let p=Object.fromEntries(new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/London',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date()).map(x=>[x.type,x.value]));return p.year+'-'+p.month+'-'+p.day};
 let rows=[],notes={},remember=false,selected=ukToday(),windowDays=7,current='today';
 function validDay(day){return typeof day==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(day)&&Number.isFinite(dayNum(day))&&new Date(day+'T00:00:00Z').toISOString().slice(0,10)===day}
@@ -161,15 +161,24 @@ async function refreshHealth(){
  const v=raw.values||[],h=v[0]||[],out={date};
  for(const [key,label] of [['sleep_hours','Sleep Analysis [Total] (hr)'],['resting_hr_bpm','Resting Heart Rate (bpm)']]){
  const i=h.indexOf(label);if(i<0)continue;
- const a=v.slice(1).filter(row=>String(row[0]).startsWith(date)&&row[i]!==undefined&&row[i]!=='').map(row=>Number(row[i]));
+ const a=v.slice(1).filter(row=>String(row[0]).startsWith(date)&&row[i]!=null&&String(row[i]).trim()!=='').map(row=>Number(row[i]));
  if(a.length===1&&Number.isFinite(a[0])&&a[0]>0&&(key!=='sleep_hours'||a[0]<=24))out[key]=a[0];
+ }
+ for(const [key,label,mode] of [['apple_sdnn_ms','Heart Rate Variability (ms)','median'],['exercise_minutes','Apple Exercise Time (min)','sum'],['steps','Step Count (steps)','sum']]){
+ const i=h.indexOf(label);if(i<0)continue;
+ const samples=new Map();let conflict=false;
+ for(const row of v.slice(1)){const t=String(row[0]);if(!t.startsWith(date)||row[i]==null||String(row[i]).trim()==='')continue;const x=Number(row[i]);if(!Number.isFinite(x)||x<0||(mode==='median'&&x===0))continue;if(samples.has(t)&&samples.get(t)!==x)conflict=true;samples.set(t,x);}
+ const a=[...samples.values()];if(!a.length||conflict)continue;
+ if(mode==='median')out[key]=median(a);
+ else if(key==='exercise_minutes'&&a.every(x=>x<=1))out[key]=a.reduce((sum,x)=>sum+x,0);
+ else if(key==='steps')out[key]=Math.round(a.reduce((sum,x)=>sum+x,0));
  }
  if(Object.keys(out).length>1){add.push(cleanRow(out));seen.add(date);}
  }
  if(epoch!==readEpoch)return;
  if(add.length){rows=mergeRows(rows,add);selected=rows.at(-1).date;persist();render();nhQueue();}
  try{localStorage.setItem('nhSourceFolder',folder)}catch{}
- readStatus('Imported sleep/resting HR for '+add.length+' dates. HRV, exercise and steps pending validation. '+(list.nextPageToken?'More files available.':'')+' '+new Date().toLocaleTimeString('en-GB'));
+ readStatus('Imported available daily measurements for '+add.length+' dates. HRV: daily median; activity: interval totals. '+(list.nextPageToken?'More files available.':'')+' '+new Date().toLocaleTimeString('en-GB'));
  }catch(e){readStatus(e.message)}finally{readBusy=false;}
 }
 $('nhReadConnect').onclick=()=>{
