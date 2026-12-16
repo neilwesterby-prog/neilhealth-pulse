@@ -62,14 +62,17 @@ $('saveNote').onclick=()=>{const v=$('journalNotes').value.trim().slice(0,2000);
 window.addEventListener('resize',()=>{if(current==='trends'){const vis=rows.filter(x=>x.date<=selected&&dayNum(selected)-dayNum(x.date)<windowDays);SPEC.forEach((s,i)=>chart($('chart'+i),vis,s))}});
 render();
 </script><script>
-let nhToken=null,nhExpiry=0,nhBusy=false,nhEpoch=0,nhPending=false,nhLastPayload=null;
+let nhToken=null,nhExpiry=0,nhBusy=false,nhEpoch=0,nhPending=false,nhLastPayload=null,nhVerified=false,nhWanted=false,nhDirty=false,nhConnecting=false,nhTimer=null;
 const nhStatus=t=>$('nhStatus').textContent=t;
-const nhReady=()=>!!nhToken&&Date.now()<nhExpiry;
+const nhReady=()=>nhVerified&&!!nhToken&&Date.now()<nhExpiry;
+const nhAuth=()=>!!nhToken&&Date.now()<nhExpiry;
+function nhPreference(v){nhWanted=v;try{localStorage.setItem('nhDriveReconnect',String(v))}catch{}}
+function nhQueue(){if(!$('nhAuto').checked)return;nhDirty=true;if(nhReady())nhUpload();else nhStatus('Backup pending in this session. Reconnect Google Drive.');}
 async function nhRequest(path,opts={},epoch=nhEpoch){
- if(!nhReady()||epoch!==nhEpoch)throw Error('Reconnect Google Drive.');
+ if(!nhAuth()||epoch!==nhEpoch)throw Error('Reconnect Google Drive.');
  const r=await fetch('https://www.googleapis.com/'+path,{...opts,headers:{...opts.headers,Authorization:'Bearer '+nhToken}});
  if(epoch!==nhEpoch)throw Error('Disconnected.');
- if(r.status===401){nhToken=null;throw Error('Access expired. Reconnect.');}
+ if(r.status===401){nhToken=null;nhVerified=false;throw Error('Access expired. Reconnect.');}
  if(!r.ok){let m='';try{m=(await r.json()).error.message}catch{}throw Error('Drive '+r.status+': '+m);}
  return r.json();
 }
@@ -81,14 +84,15 @@ async function nhFolder(epoch){
  if(!created.id)throw Error('Folder ID missing.');return created.id;
 }
 async function nhUpload(test=false){
- if(!nhReady()){nhStatus('Connect Google Drive first.');return;}
+ if(!nhReady()){if(!test)nhDirty=true;nhStatus('Reconnect Google Drive to continue.');return;}
  if(nhBusy){if(!test)nhPending=true;return;}
  const payload=JSON.stringify({rows,notes});
  if(!test&&payload===nhLastPayload){nhStatus('No changes since last successful backup.');return;}
  if(!test&&!rows.length&&!Object.keys(notes).length){nhStatus('No health records or notes to back up.');return;}
  nhBusy=true;const epoch=nhEpoch;
  try{
- nhStatus('Preparing private folder…');const folder=await nhFolder(epoch);
+ nhStatus('Checking backup folder…');const folder=await nhFolder(epoch);
+ if(!test){const privacy=await nhRequest('drive/v3/files/'+encodeURIComponent(folder)+'?fields=shared,permissions(type,role,emailAddress)',{},epoch);if(privacy.shared!==false||!privacy.permissions?.length||privacy.permissions.some(p=>p.type!=='user'||p.role!=='owner'||p.emailAddress?.toLowerCase()!=='neil@westerby.uk'))throw Error('Health backup paused: folder privacy must be verified.');}
  const stamp=new Date().toISOString(),name=(test?'NeilHealth-Connection-Test-':'NeilHealth-Backup-')+stamp.replace(/[:.]/g,'-')+'.json';
  const data=test?{schema:'neilhealth-drive-test/v1',test:true,created_at:stamp}:{schema:'neilhealth-backup/v1',created_at:stamp,...JSON.parse(payload)};
  nhStatus('Creating file…');
@@ -97,24 +101,31 @@ async function nhUpload(test=false){
  nhStatus('Uploading file content…');
  const saved=await nhRequest('upload/drive/v3/files/'+encodeURIComponent(file.id)+'?uploadType=media&fields=id,name,size',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)},epoch);
  if(!saved.id||Number(saved.size)<=0)throw Error('Upload not confirmed.');
- if(!test)nhLastPayload=payload;
+ if(!test){nhLastPayload=payload;nhDirty=false;}
  nhStatus((test?'Test upload successful: ':'Backup successful: ')+name);
  $('nhLast').textContent='Last confirmed upload: '+new Date().toLocaleString('en-GB');
- }catch(e){nhStatus(e.message);}finally{nhBusy=false;if(nhPending){nhPending=false;if(nhReady()&&$('nhAuto').checked)nhUpload();}}
+ }catch(e){if(!test)nhDirty=true;nhStatus(e.message);}finally{nhBusy=false;if(nhPending){nhPending=false;if(nhReady()&&$('nhAuto').checked)nhUpload();}}
 }
-$('nhConnect').onclick=()=>{
- if(!window.google?.accounts?.oauth2){nhStatus('Google sign-in not loaded. Reload in Safari.');return;}
- const epoch=++nhEpoch;nhToken=null;
- google.accounts.oauth2.initTokenClient({client_id:'340677529607-ub4edpgdst9fdgdrq6s0452l9s3e2d3j.apps.googleusercontent.com',scope:'https://www.googleapis.com/auth/drive.file',login_hint:'neil@westerby.uk',error_callback:e=>nhStatus(e.type||'Sign-in failed'),callback:async r=>{
- if(epoch!==nhEpoch)return;if(r.error){nhStatus(r.error);return;}
+function nhConnect(silent=false){
+ if(nhConnecting)return;
+ if(!window.google?.accounts?.oauth2){if(!silent)nhStatus('Google sign-in not loaded. Reload in Safari.');return;}
+ nhConnecting=true;const epoch=++nhEpoch;nhToken=null;nhVerified=false;
+ clearTimeout(nhTimer);
+ const fail=()=>{if(epoch!==nhEpoch)return;nhConnecting=false;nhToken=null;nhVerified=false;nhStatus('Reconnect Google Drive'+(nhDirty?' — backup pending in this session.':'.'));};
+ nhTimer=setTimeout(fail,60000);
+ try{google.accounts.oauth2.initTokenClient({client_id:'340677529607-ub4edpgdst9fdgdrq6s0452l9s3e2d3j.apps.googleusercontent.com',scope:'https://www.googleapis.com/auth/drive.file',login_hint:'neil@westerby.uk',error_callback:fail,callback:async r=>{
+ if(epoch!==nhEpoch||!nhConnecting)return;clearTimeout(nhTimer);if(r.error){fail();return;}
  nhToken=r.access_token;nhExpiry=Date.now()+Number(r.expires_in)*1000-30000;
- try{const about=await nhRequest('drive/v3/about?fields=user(emailAddress)',{},epoch);if(about.user?.emailAddress?.toLowerCase()!=='neil@westerby.uk')throw Error('Wrong Google account. Use Westerby.');nhStatus('Connected to private Westerby Drive.');}catch(e){nhToken=null;nhStatus(e.message);}
- }}).requestAccessToken({prompt:''});
-};
-$('nhDisconnect').onclick=()=>{nhEpoch++;nhToken=null;nhStatus('Disconnected.');};
+ try{const about=await nhRequest('drive/v3/about?fields=user(emailAddress)',{},epoch);if(epoch!==nhEpoch)return;if(about.user?.emailAddress?.toLowerCase()!=='neil@westerby.uk')throw Error('Wrong Google account. Use Westerby.');nhVerified=true;nhConnecting=false;nhPreference(true);nhStatus('Connected to Westerby Drive.');nhTimer=setTimeout(()=>{if(epoch===nhEpoch){nhVerified=false;nhToken=null;nhStatus('Google session expired. Tap Connect to renew.');}},Math.max(0,nhExpiry-Date.now()));if(nhDirty&&$('nhAuto').checked)nhUpload();}catch(e){fail();nhStatus(e.message);}
+ }}).requestAccessToken({prompt:silent?'none':''});}catch(e){fail();}
+}
+$('nhConnect').onclick=()=>nhConnect(false);
+$('nhDisconnect').onclick=()=>{nhEpoch++;clearTimeout(nhTimer);nhToken=null;nhVerified=false;nhConnecting=false;nhPreference(false);nhStatus('Disconnected.');};
 $('nhTest').onclick=()=>nhUpload(true);$('nhBackup').onclick=()=>nhUpload(false);
 try{$('nhAuto').checked=localStorage.getItem('nhDriveAuto')==='true'}catch{}
 $('nhAuto').onchange=()=>{try{localStorage.setItem('nhDriveAuto',String($('nhAuto').checked))}catch{}};
-for(const id of ['import','saveNote','removeNote'])$(id).addEventListener('click',()=>{if(nhReady()&&$('nhAuto').checked)nhUpload()});
-$('file').addEventListener('change',()=>{const f=$('file').files[0];if(f&&nhReady()&&$('nhAuto').checked)f.text().then(()=>{if(nhReady()&&$('nhAuto').checked)nhUpload()}).catch(()=>{})});
+for(const id of ['import','saveNote','removeNote'])$(id).addEventListener('click',()=>{nhQueue()});
+$('file').addEventListener('change',()=>{const f=$('file').files[0];if(f&&$('nhAuto').checked)f.text().then(()=>nhQueue()).catch(()=>{})});
+try{nhWanted=localStorage.getItem('nhDriveReconnect')==='true'}catch{}
+window.addEventListener('load',()=>{if(nhWanted&&!nhReady())nhConnect(true)});
 </script><script src="https://accounts.google.com/gsi/client" async defer></script></body></html>
