@@ -136,7 +136,7 @@ async function readAPI(url,epoch){
  if(epoch!==readEpoch||!readToken||Date.now()>=readUntil)throw Error('Authorise read-only import again.');
  const r=await fetch(url,{headers:{Authorization:'Bearer '+readToken}});
  if(epoch!==readEpoch)throw Error('Disconnected.');
- if(!r.ok)throw Error('Google API error '+r.status);
+ if(!r.ok){let detail={};try{detail=(await r.json()).error||{}}catch{}const service=new URL(url).hostname==='sheets.googleapis.com'?'Google Sheets':'Google Drive';const reason=detail.details?.find(x=>x.reason)?.reason||detail.errors?.[0]?.reason||detail.status||'';throw Error(service+' API '+r.status+(reason?' ('+reason+')':'')+': '+(detail.message||'Request refused.'));}
  return r.json();
 }
 async function refreshHealth(){
